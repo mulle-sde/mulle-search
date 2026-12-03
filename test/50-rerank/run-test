@@ -1,0 +1,88 @@
+#! /usr/bin/env bash
+#
+# Semantic rerank: RRF fusion changes the order, incomplete vectors force an
+# explicit textual query, and a dead endpoint is an error.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-rerank.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+LOG="${TMP}/requests.log"
+MAP="${TMP}/map.json"
+
+mkdir -p "${PROJECT}/dox"
+
+printf 'alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha SEM_A\n' \
+   > "${PROJECT}/README.md"
+printf 'alpha alpha SEM_B\n' > "${PROJECT}/dox/b.md"
+printf 'alpha SEM_C\n' > "${PROJECT}/dox/c.md"
+
+cat > "${MAP}" <<'EOF'
+[
+   {"contains": "SEM_B", "vec": [0.0, 1.0]},
+   {"contains": "SEM_C", "vec": [0.5, 0.8660254]},
+   {"contains": "SEM_A", "vec": [1.0, 0.0]},
+   {"contains": "alpha", "vec": [0.0, 1.0]}
+]
+EOF
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+start_fake_ollama map "${LOG}" "${MAP}"
+"${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" >/dev/null 2>&1
+
+expect_eq "vectors" "3" "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE model = 'test-model';"`"
+
+sqlite3 "${DB}" "
+   DELETE FROM chunk_vectors
+    WHERE chunk_id IN (
+       SELECT c.id FROM chunks c JOIN docs d ON d.id = c.doc_id
+        WHERE d.title = 'README.md');"
+expect_eq "bm25-only candidate left unembedded" "2" "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE model = 'test-model';"`"
+
+out_no="$("${SEARCH}" query --plain --db "${DB}" --model test-model --no-rerank --limit 3 alpha)"
+first_no="`printf '%s\n' "${out_no}" | sed -n '1p' | cut -d'|' -f1`"
+expect_eq "bm25 first" "README.md" "${first_no}"
+
+run_expect_fail "incomplete vectors fail" "Vector index incomplete" \
+   "${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 3 alpha
+run_expect_fail "incomplete vectors suggest textual" "--textual" \
+   "${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 3 alpha
+
+out_partial="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --textual --limit 3 alpha)"
+expect_eq "textual query uses text ranking" "${out_no}" "${out_partial}"
+
+"${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" --rebuild >/dev/null 2>&1
+
+out_re="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 3 alpha)"
+first_re="`printf '%s\n' "${out_re}" | sed -n '1p' | cut -d'|' -f1`"
+expect_eq "rerank first" "b.md" "${first_re}"
+
+if [ "${out_no}" = "${out_re}" ]
+then
+   fail "rerank did not change the order"
+fi
+
+out_re2="$("${SEARCH}" query --plain --db "${DB}" --url "${OLLAMA_URL}" --limit 3 alpha)"
+first_re2="`printf '%s\n' "${out_re2}" | sed -n '1p' | cut -d'|' -f1`"
+expect_eq "recorded model reused" "b.md" "${first_re2}"
+
+tail -n 1 "${LOG}" | jq -e '.input == ["alpha"]' >/dev/null \
+   || fail "query was not embedded for rerank"
+
+run_expect_fail "dead endpoint fails" "No query vector" \
+   "${SEARCH}" query --plain --db "${DB}" --model test-model --url http://127.0.0.1:1 --limit 3 alpha
+run_expect_fail "dead endpoint suggests textual" "--textual" \
+   "${SEARCH}" query --plain --db "${DB}" --model test-model --url http://127.0.0.1:1 --limit 3 alpha
+
+out_fb="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url http://127.0.0.1:1 --textual --limit 3 alpha)"
+expect_eq "textual query ignores dead endpoint" "${out_no}" "${out_fb}"
+
+echo "OK"

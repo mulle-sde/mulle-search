@@ -1,0 +1,113 @@
+#! /usr/bin/env bash
+#
+# CLI smoke test: dispatcher, help, and argument errors.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-smoke.XXXXXX")"
+trap cleanup_test EXIT
+
+out="$("${SEARCH}" version)"
+expect_eq "version" "0.0.0" "${out}"
+
+out="$("${SEARCH}" libexec-dir)"
+[ -d "${out}" ] || fail "libexec-dir does not exist: ${out}"
+expect_file "libexec common" "${out}/mulle-search-common.sh"
+expect_file "libexec chunker" "${out}/mulle-search-chunk.awk"
+
+out="$("${SEARCH}" help 2>&1 || true)"
+expect_contains "help add" "add" "${out}"
+expect_contains "help create" "create" "${out}"
+expect_contains "help index" "index" "${out}"
+expect_contains "help embed" "embed" "${out}"
+expect_contains "help query" "query" "${out}"
+expect_contains "help status" "status" "${out}"
+expect_contains "help doctor" "doctor" "${out}"
+expect_contains "help list" "list" "${out}"
+expect_contains "help version" "version" "${out}"
+
+out="$("${SEARCH}" add --help 2>&1 || true)"
+expect_not_contains "add help no option error" "Unknown option" "${out}"
+expect_contains "add help brains" "--brains" "${out}"
+expect_contains "add help brain" "--brain" "${out}"
+expect_contains "add help repo" "--repo" "${out}"
+expect_contains "add help global" "--global" "${out}"
+expect_contains "add help kind" "--kind" "${out}"
+expect_contains "add help all" "--all" "${out}"
+expect_contains "add help rebuild" "--rebuild" "${out}"
+expect_contains "add help dry-run" "--dry-run" "${out}"
+
+out="$("${SEARCH}" index --help 2>&1 || true)"
+expect_contains "index help" "index [options]" "${out}"
+expect_contains "index help model" "--model" "${out}"
+expect_contains "index help url" "--url" "${out}"
+expect_contains "index help rebuild" "--rebuild" "${out}"
+
+out="$("${SEARCH}" embed --help 2>&1 || true)"
+expect_not_contains "embed help no option error" "Unknown option" "${out}"
+expect_contains "embed help model" "--model" "${out}"
+expect_contains "embed help rebuild" "--rebuild" "${out}"
+expect_contains "embed default url" "localhost:11435" "${out}"
+
+out="$("${SEARCH}" create --help 2>&1 || true)"
+expect_contains "create help" "create [options]" "${out}"
+expect_contains "create help force" "--force" "${out}"
+
+run_expect_fail "reindex command removed" "Unknown command" \
+   "${SEARCH}" reindex --help
+
+out="$("${SEARCH}" create --db "${TMP}/created.db" 2>&1)"
+expect_file "create database" "${TMP}/created.db"
+expect_eq "create schema version present" "YES" \
+   "`[ -n "\`sqlite3 "${TMP}/created.db" "SELECT value FROM meta WHERE key = 'schema_version';"\`" ] && echo YES || echo NO`"
+
+run_expect_fail "create refuses existing database" "already exists" \
+   "${SEARCH}" create --db "${TMP}/created.db"
+
+"${SEARCH}" create --db "${TMP}/created.db" --force >/dev/null 2>&1
+expect_eq "create force resets chunks" "0" \
+   "`sqlite3 "${TMP}/created.db" "SELECT count(*) FROM chunks;"`"
+
+out="$("${SEARCH}" status --help 2>&1 || true)"
+expect_contains "status help" "status [options]" "${out}"
+expect_contains "status help db" "--db" "${out}"
+expect_contains "status help url" "--url" "${out}"
+
+out="$("${SEARCH}" doctor --help 2>&1 || true)"
+expect_contains "doctor help" "doctor [options]" "${out}"
+expect_contains "doctor help db" "--db" "${out}"
+expect_contains "doctor help url" "--url" "${out}"
+
+out="$("${SEARCH}" list --help 2>&1 || true)"
+expect_contains "list help" "list [options]" "${out}"
+expect_contains "list help db" "--db" "${out}"
+expect_contains "list help kind" "--kind" "${out}"
+
+out="$("${SEARCH}" query --help 2>&1 || true)"
+expect_contains "query help textual" "--textual" "${out}"
+expect_contains "query help no-rerank" "--no-rerank" "${out}"
+expect_contains "query help repo" "--repo" "${out}"
+expect_contains "query help all" "--all" "${out}"
+expect_contains "query help json" "--json" "${out}"
+expect_contains "query default url" "localhost:11435" "${out}"
+
+if "${SEARCH}" bogus-command >/dev/null 2>&1
+then
+   fail "unknown command was accepted"
+fi
+
+out="$("${SEARCH}" query --db "${TMP}/missing.db" foo 2>&1 || true)"
+expect_contains "missing database" "No search database" "${out}"
+
+out="$("${SEARCH}" query --db "${TMP}/missing.db" 2>&1 || true)"
+expect_contains "missing query" "Missing query" "${out}"
+
+out="$("${SEARCH}" add --bogus 2>&1 || true)"
+expect_contains "unknown add option" "Unknown option" "${out}"
+
+echo "OK"

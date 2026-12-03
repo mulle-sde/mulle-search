@@ -1,0 +1,133 @@
+#! /usr/bin/env bash
+#
+# Embedding: batching, incremental missing-vector fill, rebuild, payload shape,
+# and errors.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-embed.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+LOG="${TMP}/requests.log"
+
+mkdir -p "${PROJECT}/dox"
+
+cat > "${PROJECT}/README.md" <<'EOF'
+# Root
+
+EMBED_SENTINEL body text.
+EOF
+printf 'embedded document\n' > "${PROJECT}/dox/b.md"
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+
+start_fake_ollama fixed "${LOG}"
+
+out="$("${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" --batch 1 2>&1)"
+expect_contains "embed count" "Indexing 2 chunk(s)" "${out}"
+expect_contains "embed stored" "Indexed 2 chunk(s)" "${out}"
+expect_eq "vector rows" "2" "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE model = 'test-model';"`"
+expect_eq "vector dims" "2|2" "`sqlite3 "${DB}" "SELECT min(dim) || '|' || max(dim) FROM chunk_vectors WHERE model = 'test-model';"`"
+expect_eq "recorded model" "test-model" "`sqlite3 "${DB}" "SELECT value FROM meta WHERE key = 'embed_model';"`"
+expect_eq "one request per batch" "2" "`wc -l < "${LOG}"`"
+
+jq -s -e 'map(.model == "test-model") | all' "${LOG}" >/dev/null \
+   || fail "embed request has the wrong model"
+jq -s -e 'map((.input | length) == 1) | all' "${LOG}" >/dev/null \
+   || fail "batch 1 sent more than one input"
+jq -s -e '[.[].input[]] | (map(startswith("README.md\n")) | any) and (map(contains("EMBED_SENTINEL")) | any)' "${LOG}" >/dev/null \
+   || fail "embedding input does not carry title and text"
+
+out="$("${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" 2>&1)"
+expect_contains "incremental skip" "All chunks already have vectors" "${out}"
+expect_eq "incremental made no request" "2" "`wc -l < "${LOG}"`"
+
+cat > "${PROJECT}/README.md" <<'EOF'
+# Root
+
+EMBED_NEW_SENTINEL replacement body.
+EOF
+out="$("${SEARCH}" add --db "${DB}" "${PROJECT}" 2>&1)"
+expect_contains "index warns about unembedded chunks" "new chunks are not embedded" "${out}"
+expect_eq "index added chunks" "2" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunks;"`"
+expect_eq "index left old vector behind" "1" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors;"`"
+
+run_expect_fail "query on incomplete vectors fails" "Vector index incomplete" \
+   "${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" alpha
+
+"${SEARCH}" add --rebuild --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+expect_eq "index rebuild drops vectors" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors;"`"
+
+out="$("${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" --rebuild 2>&1)"
+expect_contains "embed rebuild embeds all" "Indexing 2 chunk(s)" "${out}"
+expect_eq "embed rebuild request" "3" "`wc -l < "${LOG}"`"
+
+out="$("${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" --rebuild --batch 2 2>&1)"
+expect_contains "rebuild count" "Indexing 2 chunk(s)" "${out}"
+expect_eq "rebuild one request" "4" "`wc -l < "${LOG}"`"
+expect_eq "rebuild vector rows" "2" "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE model = 'test-model';"`"
+expect_eq "rebuild recorded model" "test-model" "`sqlite3 "${DB}" "SELECT value FROM meta WHERE key = 'embed_model';"`"
+
+out="$("${SEARCH}" embed --db "${DB}" --model other-model --url "${OLLAMA_URL}" 2>&1)"
+expect_contains "model change warning" "dropping all vectors" "${out}"
+expect_contains "model change reembeds" "Indexing 2 chunk(s)" "${out}"
+expect_eq "old model vectors gone" "0" "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE model = 'test-model';"`"
+expect_eq "new model vectors" "2" "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE model = 'other-model';"`"
+expect_eq "new recorded model" "other-model" "`sqlite3 "${DB}" "SELECT value FROM meta WHERE key = 'embed_model';"`"
+expect_eq "model change request" "5" "`wc -l < "${LOG}"`"
+
+out="$("${SEARCH}" status --db "${DB}" --model test-model --url "${OLLAMA_URL}" 2>&1 | sed 's/[[:space:]][[:space:]]*/ /g')"
+expect_contains "status chunks" "Chunks: 2 (2 vectorized)" "${out}"
+expect_contains "status sqlite-vec" "sqlite-vec:" "${out}"
+expect_contains "status indexing" "Indexing:" "${out}"
+expect_contains "status search" "Search: textual plus semantic rerank" "${out}"
+
+out="$("${SEARCH}" embed --db "${DB}" --model other-model --url "${OLLAMA_URL}" 2>&1)"
+expect_contains "second model incremental" "All chunks already have vectors" "${out}"
+
+DB5="${TMP}/partial.db"
+cp "${DB}" "${DB5}"
+sqlite3 "${DB5}" "DELETE FROM chunk_vectors WHERE chunk_id = (SELECT id FROM chunks LIMIT 1);"
+out="$("${SEARCH}" embed --db "${DB5}" --model other-model --url "${OLLAMA_URL}" 2>&1)"
+expect_contains "embed fills missing vectors" "Indexing 1 missing chunk(s)" "${out}"
+expect_eq "partial vectors filled" "2" \
+   "`sqlite3 "${DB5}" "SELECT count(*) FROM chunk_vectors WHERE model = 'other-model';"`"
+
+rm "${PROJECT}/dox/b.md"
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+expect_eq "deleted doc chunks" "1" "`sqlite3 "${DB}" "SELECT count(*) FROM chunks;"`"
+expect_eq "vectors after delete" "1" "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors;"`"
+expect_eq "orphan vectors" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE chunk_id NOT IN (SELECT id FROM chunks);"`"
+
+DB2="${TMP}/error.db"
+"${SEARCH}" add --db "${DB2}" "${PROJECT}" >/dev/null 2>&1
+stop_fake_ollama
+start_fake_ollama error "${TMP}/error.log"
+run_expect_fail "ollama error" 'Try "ollama pull test-model"' \
+   "${SEARCH}" embed --db "${DB2}" --model test-model --url "${OLLAMA_URL}"
+
+DB3="${TMP}/dead.db"
+"${SEARCH}" add --db "${DB3}" "${PROJECT}" >/dev/null 2>&1
+run_expect_fail "unreachable ollama" "No response from Ollama" \
+   "${SEARCH}" embed --db "${DB3}" --model test-model --url http://127.0.0.1:1
+
+DB4="${TMP}/old.db"
+sqlite3 "${DB4}" "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);"
+run_expect_fail "old schema" "too old" \
+   "${SEARCH}" embed --db "${DB4}" --model test-model --url "${OLLAMA_URL}"
+
+run_expect_fail "missing database" "No search database" \
+   "${SEARCH}" embed --db "${TMP}/missing.db" --model test-model --url "${OLLAMA_URL}"
+
+echo "OK"

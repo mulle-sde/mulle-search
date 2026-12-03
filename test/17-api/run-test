@@ -1,0 +1,109 @@
+#! /usr/bin/env bash
+#
+# API files: explicit file, repo tag, title, keywords, and the api group.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-api.XXXXXX")"
+trap cleanup_test EXIT
+
+API="${TMP}/index.md"
+DB="${TMP}/index.db"
+
+cat > "${API}" <<'EOF2'
+<!-- Keywords: api, core, memory -->
+# mulle-core API
+
+API_SENTINEL allocate and free.
+EOF2
+touch -t 202001010101 "${API}"
+
+"${SEARCH}" add --db "${DB}" --kind api --repo mulle-core "${API}" >/dev/null 2>&1
+
+expect_eq "api source" "api|mulle-core|mulle-core|repo" \
+   "`sqlite3 "${DB}" "SELECT kind || '|' || name || '|' || repo || '|' || visibility FROM sources;"`"
+expect_eq "api kind and ref" "api|mulle-core" \
+   "`sqlite3 "${DB}" "SELECT d.kind || '|' || l.ref FROM docs d JOIN locations l ON l.doc_id = d.id;"`"
+expect_eq "api title" "mulle-core API" \
+   "`sqlite3 "${DB}" "SELECT title FROM docs;"`"
+expect_eq "api keyword comment not in body" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunks WHERE text LIKE '%Keywords:%' OR text LIKE '%<!--%';"`"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --repo mulle-core API_SENTINEL)"
+expect_contains "api result row" "mulle-core API|mulle-core|api|" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --repo mulle-core memory)"
+expect_contains "api keywords searchable" "mulle-core API|mulle-core|api|" "${out}"
+
+human="$("${SEARCH}" query --db "${DB}" --no-rerank --repo mulle-core API_SENTINEL)"
+expect_contains "api selector" "api:mulle-core" "${human}"
+
+expect_eq "api locate" "${API}" \
+   "$("${SEARCH}" locate --db "${DB}" api:mulle-core)"
+
+cat > "${API}" <<'EOF2'
+<!-- Keywords: api, core, memory -->
+# mulle-core API
+
+API_NEW_OLDER_SENTINEL allocate and free.
+EOF2
+touch -t 201901010101 "${API}"
+"${SEARCH}" add --db "${DB}" --kind api --repo mulle-core "${API}" >/dev/null 2>&1
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --repo mulle-core API_SENTINEL)"
+expect_contains "older api file keeps old content" "mulle-core API|mulle-core|api|" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --repo mulle-core API_NEW_OLDER_SENTINEL)"
+expect_eq "older api file is not ingested" "" "${out}"
+
+cat > "${API}" <<'EOF2'
+<!-- Keywords: api, core, memory -->
+# mulle-core API
+
+API_NEWEST_SENTINEL allocate and free.
+EOF2
+touch -t 202101010101 "${API}"
+"${SEARCH}" add --db "${DB}" --kind api --repo mulle-core "${API}" >/dev/null 2>&1
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --repo mulle-core API_NEWEST_SENTINEL)"
+expect_contains "newer api file is ingested" "mulle-core API|mulle-core|api|" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --repo mulle-core API_SENTINEL)"
+expect_eq "old api content removed" "" "${out}"
+
+DB2="${TMP}/override.db"
+"${SEARCH}" add --db "${DB2}" --kind api --repo mulle-core \
+   --ref custom --title "Custom API" "${API}" >/dev/null 2>&1
+expect_eq "api ref override" "custom|Custom API" \
+   "`sqlite3 "${DB2}" "SELECT l.ref || '|' || d.title FROM docs d JOIN locations l ON l.doc_id = d.id;"`"
+
+APIDIR="${TMP}/api-tree"
+DIRDB="${TMP}/dir.db"
+mkdir -p "${APIDIR}/toc" "${APIDIR}/mulle-allocator"
+cat > "${APIDIR}/toc/index.md" <<'EOF2'
+<!-- Keywords: api, core -->
+# mulle-core API
+
+API_DIR_CORE_SENTINEL
+EOF2
+cat > "${APIDIR}/mulle-allocator/index.md" <<'EOF2'
+<!-- Keywords: api, allocator -->
+# mulle-allocator API
+
+API_DIR_ALLOC_SENTINEL
+EOF2
+
+"${SEARCH}" add --db "${DIRDB}" --kind api --global "${APIDIR}" >/dev/null 2>&1
+expect_eq "api directory refs" "mulle-allocator|toc" \
+   "`sqlite3 "${DIRDB}" "SELECT group_concat(ref, '|') FROM (SELECT l.ref AS ref FROM docs d JOIN locations l ON l.doc_id = d.id ORDER BY l.ref);"`"
+out="$("${SEARCH}" query --plain --db "${DIRDB}" --no-rerank API_DIR_ALLOC_SENTINEL)"
+expect_contains "api directory result" "mulle-allocator API|mulle-allocator|api|" "${out}"
+human="$("${SEARCH}" query --db "${DIRDB}" --no-rerank API_DIR_ALLOC_SENTINEL)"
+expect_contains "api directory selector" "api:mulle-allocator" "${human}"
+
+run_expect_fail "api directory ref rejected" "--ref and --title require a single API file" \
+   "${SEARCH}" add --db "${TMP}/dir-ref.db" --kind api --ref x "${APIDIR}"
+run_expect_fail "api options need api kind" "--ref and --title require --kind api" \
+   "${SEARCH}" add --db "${TMP}/bad.db" --ref x "${TMP}"
+
+echo "OK"

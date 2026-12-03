@@ -1,0 +1,120 @@
+#! /usr/bin/env bash
+#
+# Per-brain indexing: one brain can be repo scoped, another global. The
+# --brain call is the unit mulle-sde uses.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-brain-tags.XXXXXX")"
+trap cleanup_test EXIT
+
+BRAINS="${TMP}/brains"
+CONTENT="${TMP}/content"
+DB="${TMP}/index.db"
+
+mkdir -p "${BRAINS}/demo/howto/coder/demo" "${BRAINS}/global/howto/coder/global" "${CONTENT}"
+
+cat > "${BRAINS}/demo/TOC.md" <<'TOC'
+| ID | Title | What it covers | Members | Updated | Tags |
+|---|---|---|---|---|---|
+| coder/demo | Demo Topic | demo | | | |
+TOC
+cat > "${CONTENT}/demo.md" <<'EOF2'
+# Demo content
+
+Demo howto note. DEMO_SENTINEL
+EOF2
+touch -t 202001010101 "${CONTENT}/demo.md"
+
+cat > "${BRAINS}/demo/howto/coder/demo/index.md" <<EOF2
+---
+brain_id: coder/demo
+keywords: demo
+summary: Demo summary.
+brain_url: file://${CONTENT}/demo.md
+---
+Demo stub. DO_NOT_INDEX_DEMO
+EOF2
+
+cat > "${BRAINS}/global/TOC.md" <<'TOC'
+| ID | Title | What it covers | Members | Updated | Tags |
+|---|---|---|---|---|---|
+| coder/global | Global Topic | global | | | |
+TOC
+cat > "${CONTENT}/global.md" <<'EOF2'
+# Global content
+
+Global howto note. GLOBAL_BRAIN_SENTINEL
+EOF2
+touch -t 202001010101 "${CONTENT}/global.md"
+
+cat > "${BRAINS}/global/howto/coder/global/index.md" <<EOF2
+---
+brain_id: coder/global
+keywords: global
+summary: Global summary.
+brain_url: file://${CONTENT}/global.md
+---
+Global stub. DO_NOT_INDEX_GLOBAL
+EOF2
+
+"${SEARCH}" add --db "${DB}" --brains-dir "${BRAINS}" --brain demo --repo dep >/dev/null 2>&1
+"${SEARCH}" add --db "${DB}" --brains-dir "${BRAINS}" --brain global --global >/dev/null 2>&1
+
+expect_eq "brain source tags" "${BRAINS}/demo|dep|repo" \
+   "`sqlite3 "${DB}" "SELECT name || '|' || COALESCE(repo, '') || '|' || visibility FROM sources WHERE kind = 'brain' AND name LIKE '%/demo';"`"
+expect_eq "global brain source tags" "${BRAINS}/global||global" \
+   "`sqlite3 "${DB}" "SELECT name || '|' || COALESCE(repo, '') || '|' || visibility FROM sources WHERE kind = 'brain' AND name LIKE '%/global';"`"
+
+query()
+{
+   "${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 20 "$@"
+}
+
+out="`query --repo dep DEMO_SENTINEL`"
+expect_contains "repo brain visible" "Demo Topic|demo/coder/demo|howto|" "${out}"
+out="`query --repo other DEMO_SENTINEL`"
+expect_eq "repo brain hidden" "" "${out}"
+out="`query --repo other GLOBAL_BRAIN_SENTINEL`"
+expect_contains "global brain always visible" "Global Topic|global/coder/global|howto|" "${out}"
+out="`query --all DEMO_SENTINEL`"
+expect_contains "all sees repo brain" "Demo Topic|demo/coder/demo|howto|" "${out}"
+
+cat > "${CONTENT}/demo.md" <<'EOF2'
+# Demo content
+
+Demo howto note. DEMO_NEW_OLDER_SENTINEL
+EOF2
+touch -t 201901010101 "${CONTENT}/demo.md"
+"${SEARCH}" add --db "${DB}" --brains-dir "${BRAINS}" --brain demo --repo dep >/dev/null 2>&1
+out="`query --repo dep DEMO_SENTINEL`"
+expect_contains "older brain body keeps old content" "Demo Topic|demo/coder/demo|howto|" "${out}"
+out="`query --repo dep DEMO_NEW_OLDER_SENTINEL`"
+expect_eq "older brain body is not ingested" "" "${out}"
+
+cat > "${CONTENT}/demo.md" <<'EOF2'
+# Demo content
+
+Demo howto note. DEMO_NEWEST_SENTINEL
+EOF2
+touch -t 202101010101 "${CONTENT}/demo.md"
+"${SEARCH}" add --db "${DB}" --brains-dir "${BRAINS}" --brain demo --repo dep >/dev/null 2>&1
+out="`query --repo dep DEMO_NEWEST_SENTINEL`"
+expect_contains "newer brain body is ingested" "Demo Topic|demo/coder/demo|howto|" "${out}"
+out="`query --repo dep DEMO_SENTINEL`"
+expect_eq "old brain body removed" "" "${out}"
+
+run_expect_fail "missing brain" 'No brain named "missing"' \
+   "${SEARCH}" add --db "${DB}" --brains-dir "${BRAINS}" --brain missing --global
+
+DB2="${TMP}/all.db"
+"${SEARCH}" add --db "${DB2}" --brains-dir "${BRAINS}" --brains >/dev/null 2>&1
+expect_eq "all brains default global" "2" \
+   "`sqlite3 "${DB2}" "SELECT count(*) FROM sources WHERE kind = 'brain' AND visibility = 'global';"`"
+
+echo "OK"

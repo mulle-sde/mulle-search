@@ -1,0 +1,103 @@
+#! /usr/bin/env bash
+#
+# Freshness: unchanged content causes no writes; an older file cannot replace
+# a newer database location; newer content replaces it.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-freshness.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+
+mkdir -p "${PROJECT}/dox"
+
+cat > "${PROJECT}/README.md" <<'EOF'
+# Stable
+
+FRESH_STABLE_SENTINEL unchanged body.
+EOF
+touch -t 202001010101 "${PROJECT}/README.md"
+
+cat > "${PROJECT}/dox/change.md" <<'EOF'
+# Change
+
+FRESH_OLD_SENTINEL original body.
+EOF
+touch -t 202001010101 "${PROJECT}/dox/change.md"
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+
+snapshot()
+{
+   sqlite3 "${DB}" "
+      SELECT
+         (SELECT group_concat(id, ',') FROM (SELECT id FROM docs ORDER BY id)) || '|' ||
+         (SELECT group_concat(updated_at, ';') FROM (SELECT updated_at FROM docs ORDER BY id)) || '|' ||
+         (SELECT group_concat(id, ',') FROM (SELECT id FROM chunks ORDER BY id)) || '|' ||
+         (SELECT group_concat(id, ',') FROM (SELECT id FROM locations ORDER BY id)) || '|' ||
+         (SELECT group_concat(mtime_ns, ',') FROM (SELECT mtime_ns FROM locations ORDER BY id)) || '|' ||
+         (SELECT group_concat(id || ':' || updated_at, ';') FROM (SELECT id, updated_at FROM sources ORDER BY id));"
+}
+
+query_db()
+{
+   "${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 50 "$@"
+}
+
+before="`snapshot`"
+sleep 1
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+after="`snapshot`"
+expect_eq "unchanged re-index makes no writes" "${before}" "${after}"
+
+#
+# An older file with different content must not overwrite the newer row.
+#
+cat > "${PROJECT}/dox/change.md" <<'EOF'
+# Change
+
+FRESH_NEW_OLDER_SENTINEL older body.
+EOF
+touch -t 201901010101 "${PROJECT}/dox/change.md"
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+expect_eq "older file makes no writes" "${before}" "`snapshot`"
+out="`query_db FRESH_OLD_SENTINEL`"
+expect_contains "old content survives older file" "change.md|dox/change.md|dox|" "${out}"
+out="`query_db FRESH_NEW_OLDER_SENTINEL`"
+expect_eq "older file content is not ingested" "" "${out}"
+
+#
+# A newer file with different content replaces the old document.
+#
+cat > "${PROJECT}/dox/change.md" <<'EOF'
+# Change
+
+FRESH_NEWEST_SENTINEL newest body.
+EOF
+touch -t 202101010101 "${PROJECT}/dox/change.md"
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+expect_eq "one document per path" "2" "`sqlite3 "${DB}" "SELECT count(*) FROM docs;"`"
+out="`query_db FRESH_NEWEST_SENTINEL`"
+expect_contains "newer file content is ingested" "change.md|dox/change.md|dox|" "${out}"
+out="`query_db FRESH_OLD_SENTINEL`"
+expect_eq "old content removed after newer file" "" "${out}"
+
+#
+# Same content with a newer mtime is still unchanged.
+#
+before="`snapshot`"
+touch -t 202201010101 "${PROJECT}/dox/change.md"
+sleep 1
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+expect_eq "same content with newer mtime makes no writes" "${before}" "`snapshot`"
+
+echo "OK"

@@ -1,0 +1,72 @@
+#! /usr/bin/env bash
+#
+# Unit test for the query parser.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "${ROOT}/test/lib/testlib.sh"
+
+log_entry()
+{
+   :
+}
+
+MULLE__SEARCH_COMMON_SH="included"
+. "${ROOT}/src/mulle-search-query.sh"
+
+check()
+{
+   local input="$1"
+   local expected="$2"
+   local actual
+
+   actual="`search::query::sanitize "${input}"`"
+   expect_eq "sanitize '${input}'" "${expected}" "${actual}"
+}
+
+check_required()
+{
+   local input="$1"
+   local needle="$2"
+   local actual
+
+   actual="`search::query::parse "${input}" | cut -f2`"
+   expect_contains "required '${input}'" "${needle}" "${actual}"
+}
+
+check_not_required()
+{
+   local input="$1"
+   local needle="$2"
+   local actual
+
+   actual="`search::query::parse "${input}" | cut -f2`"
+   expect_not_contains "not required '${input}'" "${needle}" "${actual}"
+}
+
+check "alpha beta" "(alpha OR beta)"
+check "multi-project" "(multi AND project)"
+check "c-styleguide" "(c AND styleguide)"
+check "a^b" "(a AND b)"
+check "alpha -bravo" "(alpha) NOT (bravo)"
+check "-alpha" "alpha"
+check "NOT alpha" "alpha"
+check "alpha - bravo" "(alpha) NOT (bravo)"
+check "foo^bar" "(foo AND bar)"
+check "alpha OR bravo" "(alpha OR bravo)"
+check "alpha AND bravo" "(alpha OR bravo)"
+check "alpha \"bravo charlie\"" '(alpha OR "bravo charlie")'
+check "foo*" "foo*"
+check "C++" '"C++"'
+
+check_required "+alpha beta" "docs_fts MATCH 'alpha'"
+check_not_required "+alpha beta" "docs_fts MATCH 'beta'"
+check_required "+alpha +beta" "docs_fts MATCH 'alpha'"
+check_required "+alpha +beta" "docs_fts MATCH 'beta'"
+check_required "alpha AND beta" "docs_fts MATCH 'alpha'"
+check_required "alpha AND beta" "docs_fts MATCH 'beta'"
+check_required "+multi-project beta" "docs_fts MATCH '(multi AND project)'"
+
+echo "OK"

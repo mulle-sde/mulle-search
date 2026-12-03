@@ -1,0 +1,48 @@
+#! /usr/bin/env bash
+#
+# Doctor: diagnostics and actionable guidance.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-doctor.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+LOG="${TMP}/ollama.log"
+
+mkdir -p "${PROJECT}"
+
+cat > "${PROJECT}/README.md" <<'MARKDOWN'
+# Root
+
+doctor input
+MARKDOWN
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+
+start_fake_ollama fixed "${LOG}"
+
+run_expect_fail "doctor reports issues" "Next steps:" \
+   "${SEARCH}" doctor --db "${DB}" --model test-model --url "${OLLAMA_URL}"
+
+out="`sed 's/[[:space:]][[:space:]]*/ /g' "${TMP}/fail.out"`"
+expect_contains "doctor reports sqlite3" "sqlite3:" "${out}"
+expect_contains "doctor reports sqlite-vec" "sqlite-vec:" "${out}"
+expect_contains "doctor reports indexing" "Indexing: available (test-model)" "${out}"
+expect_contains "doctor reports database" "Database: ${DB}" "${out}"
+expect_contains "doctor reports chunks" "Chunks: 1 (0 vectorized)" "${out}"
+
+run_expect_fail "doctor reports missing database" "Database:" \
+   "${SEARCH}" doctor --db "${TMP}/missing.db" --url http://127.0.0.1:1
+
+out="`sed 's/[[:space:]][[:space:]]*/ /g' "${TMP}/fail.out"`"
+expect_contains "doctor missing database guidance" "mulle-sde search update" "${out}"
+expect_contains "doctor missing indexing guidance" "ollama-embed" "${out}"
+
+echo "OK"

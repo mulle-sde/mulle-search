@@ -1,0 +1,171 @@
+#! /usr/bin/env bash
+#
+# Brain indexing: TOC titles, file/notes/metadata bodies, and stubs without
+# keywords.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-brains.XXXXXX")"
+trap cleanup_test EXIT
+
+BRAINS="${TMP}/brains"
+CONTENT="${TMP}/content"
+DB="${TMP}/index.db"
+
+mkdir -p "${BRAINS}/demo/howto/coder/local" \
+         "${BRAINS}/demo/howto/coder/nokey" \
+         "${BRAINS}/demo/howto/coder/remote" \
+         "${BRAINS}/demo/howto/coder/meta" \
+         "${BRAINS}/demo/notes/coder/remote" \
+         "${CONTENT}"
+
+cat > "${BRAINS}/demo/BRAIN.md" <<'EOF'
+---
+x-brain-manifest: 1
+brain: demo
+summary: Demo brain.
+toc: TOC.md
+---
+# Demo
+EOF
+
+cat > "${BRAINS}/demo/TOC.md" <<'EOF'
+| ID | Title | What it covers | Members | Updated | Tags |
+|---|---|---|---|---|---|
+| coder/local | Local Topic | local | | | |
+| coder/nokey | No Key Topic | nokey | | | |
+| coder/remote | Remote Topic | remote | | | |
+| coder/meta | Meta Topic | meta | | | |
+| coder | Parent Topic | parent | child | | |
+EOF
+
+cat > "${CONTENT}/local.md" <<'EOF'
+---
+summary: content summary
+---
+<!-- keywords: METADATA_ONLY, local -->
+# Local Heading
+
+LOCAL_SENTINEL body text.
+EOF
+
+cat > "${CONTENT}/nokey.md" <<'EOF'
+# No Key Heading
+
+NOKEY_SENTINEL body text.
+EOF
+
+cat > "${BRAINS}/demo/howto/coder/local/index.md" <<EOF
+---
+brain_id: coder/local
+keywords: keywordonly, local
+summary: Stub summary local.
+brain_url: file://${CONTENT}/local.md
+---
+Remote howto note local. DO_NOT_INDEX_LOCAL
+EOF
+
+cat > "${BRAINS}/demo/howto/coder/nokey/index.md" <<EOF
+---
+brain_id: coder/nokey
+summary: Stub summary nokey.
+brain_url: file://${CONTENT}/nokey.md
+---
+Remote howto note nokey. DO_NOT_INDEX_NOKEY
+EOF
+
+cat > "${BRAINS}/demo/howto/coder/remote/index.md" <<'EOF'
+---
+brain_id: coder/remote
+keywords: remote
+summary: Stub summary remote.
+brain_url: https://example.invalid/remote.md
+---
+Remote howto note remote. DO_NOT_INDEX_REMOTE
+EOF
+
+cat > "${BRAINS}/demo/notes/coder/remote/index.md" <<'EOF'
+# Remote Cached Heading
+
+REMOTE_SENTINEL cached body.
+EOF
+
+cat > "${BRAINS}/demo/howto/coder/meta/index.md" <<'EOF'
+---
+brain_id: coder/meta
+keywords: ghost, meta
+summary: Meta summary only.
+---
+Remote howto note meta. DO_NOT_INDEX_META
+EOF
+
+cat > "${BRAINS}/demo/howto/coder/child.md" <<'EOF'
+---
+brain_id: coder/child
+summary: Child summary.
+---
+Remote howto note child.
+EOF
+
+printf 'NOTES_ONLY_SENTINEL should not become a document.\n' \
+   > "${BRAINS}/demo/notes/only.md"
+
+query_db()
+{
+   "${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 50 "$@"
+}
+
+MULLE_BRAIN_HOME="${BRAINS}" "${SEARCH}" add --db "${DB}" --brains >/dev/null 2>&1
+
+expect_eq "brain docs" "5" "`sqlite3 "${DB}" "SELECT count(*) FROM docs;"`"
+expect_eq "brain chunks" "5" "`sqlite3 "${DB}" "SELECT count(*) FROM chunks;"`"
+expect_eq "brain locations" "5" "`sqlite3 "${DB}" "SELECT count(*) FROM locations;"`"
+expect_eq "brain sources" "1" "`sqlite3 "${DB}" "SELECT count(*) FROM sources WHERE kind = 'brain';"`"
+
+out="`sqlite3 "${DB}" "SELECT d.title || '|' || l.ref || '|' || d.kind FROM docs d JOIN locations l ON l.doc_id = d.id ORDER BY l.ref;"`"
+expect_contains "TOC title" "Local Topic|demo/coder/local|howto" "${out}"
+expect_contains "member title" "Parent Topic / child|demo/coder/child|howto" "${out}"
+expect_contains "metadata title" "Meta Topic|demo/coder/meta|howto" "${out}"
+
+out="`query_db LOCAL_SENTINEL`"
+expect_contains "file body" "Local Topic|demo/coder/local|howto|" "${out}"
+out="`query_db NOKEY_SENTINEL`"
+expect_contains "stub without keywords keeps its body" "No Key Topic|demo/coder/nokey|howto|" "${out}"
+out="`query_db REMOTE_SENTINEL`"
+expect_contains "notes mirror" "Remote Topic|demo/coder/remote|howto|" "${out}"
+out="`query_db keywordonly`"
+expect_contains "keywords are searchable" "Local Topic|demo/coder/local|howto|" "${out}"
+
+out="`query_db ghost`"
+expect_contains "metadata-only keyword" "Meta Topic|demo/coder/meta|howto|" "${out}"
+expect_contains "metadata summary" "Meta summary only." "${out}"
+expect_contains "metadata id" "ID: coder/meta" "${out}"
+
+out="`query_db DO_NOT_INDEX_LOCAL`"
+expect_eq "stub body local ignored" "" "${out}"
+out="`query_db DO_NOT_INDEX_NOKEY`"
+expect_eq "stub body nokey ignored" "" "${out}"
+out="`query_db DO_NOT_INDEX_META`"
+expect_eq "stub body meta ignored" "" "${out}"
+out="`query_db NOTES_ONLY_SENTINEL`"
+expect_eq "notes are not standalone documents" "" "${out}"
+
+expect_eq "no pointer boilerplate" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunks WHERE text LIKE '%Remote howto note%';"`"
+expect_eq "content frontmatter stripped" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunks WHERE text LIKE '%summary: content summary%';"`"
+expect_eq "leading HTML metadata stripped" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunks WHERE text LIKE '%METADATA_ONLY%' OR text LIKE '%<!--%';"`"
+out="`query_db METADATA_ONLY`"
+expect_eq "leading HTML metadata not searchable as body" "" "${out}"
+
+DB2="${TMP}/index2.db"
+"${SEARCH}" add --db "${DB2}" --brains-dir "${BRAINS}" >/dev/null 2>&1
+expect_eq "brains-dir option" "5" "`sqlite3 "${DB2}" "SELECT count(*) FROM docs;"`"
+
+echo "OK"

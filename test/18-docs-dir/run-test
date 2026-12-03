@@ -1,0 +1,77 @@
+#! /usr/bin/env bash
+#
+# --docs-dir selects project-relative markdown roots and excludes README.md,
+# root dox/, and other top-level markdown.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-docs-dir.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+
+mkdir -p "${PROJECT}/asset/howto" "${PROJECT}/asset/dox" \
+         "${PROJECT}/asset/dox/api/toc" "${PROJECT}/dox"
+
+printf 'README_SENTINEL\n' > "${PROJECT}/README.md"
+printf 'ROOT_DOX_SENTINEL\n' > "${PROJECT}/dox/root.md"
+printf 'TOPLEVEL_SENTINEL\n' > "${PROJECT}/BUGREPORT.md"
+printf 'ASSET_HOWTO_SENTINEL\n' > "${PROJECT}/asset/howto/guide.md"
+printf 'ASSET_DOX_SENTINEL\n' > "${PROJECT}/asset/dox/manual.md"
+printf 'ASSET_API_SENTINEL\n' > "${PROJECT}/asset/dox/api/toc/index.md"
+
+"${SEARCH}" add --db "${DB}" --repo project \
+               --docs-dir asset/howto --docs-dir asset/dox \
+               "${PROJECT}" >/dev/null 2>&1
+
+query_db()
+{
+   "${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 50 "$@"
+}
+
+out="`query_db ASSET_HOWTO_SENTINEL`"
+expect_contains "asset/howto indexed" "asset/howto/guide.md" "${out}"
+out="`query_db ASSET_DOX_SENTINEL`"
+expect_contains "asset/dox indexed" "asset/dox/manual.md" "${out}"
+out="`query_db ASSET_API_SENTINEL`"
+expect_eq "asset API not indexed as docs" "" "${out}"
+
+out="`query_db README_SENTINEL`"
+expect_eq "README excluded" "" "${out}"
+out="`query_db ROOT_DOX_SENTINEL`"
+expect_eq "root dox excluded" "" "${out}"
+out="`query_db TOPLEVEL_SENTINEL`"
+expect_eq "top-level markdown excluded" "" "${out}"
+
+#
+# A legacy index may contain API docs that were indexed as regular docs.
+# Reindexing must prune them.
+#
+source_id="`sqlite3 "${DB}" "SELECT id FROM sources WHERE name = '${PROJECT}';"`"
+sqlite3 "${DB}" "
+   INSERT INTO docs (sha, title, kind, updated_at)
+      VALUES ('legacy-api-as-docs', 'legacy api as docs', 'dox', '2026-01-01');
+   INSERT INTO locations (doc_id, source_id, origin, ref, relpath, mtime_ns, size)
+      VALUES (last_insert_rowid(), ${source_id},
+              '${PROJECT}/asset/dox/api/toc/index.md',
+              'asset/dox/api/toc/index.md',
+              'asset/dox/api/toc/index.md', 0, 0);"
+
+rm "${PROJECT}/asset/dox/manual.md"
+"${SEARCH}" add --db "${DB}" --repo project \
+           --docs-dir asset/howto --docs-dir asset/dox \
+           "${PROJECT}" >/dev/null 2>&1
+out="`query_db ASSET_DOX_SENTINEL`"
+expect_eq "removed asset doc pruned" "" "${out}"
+out="`query_db ASSET_HOWTO_SENTINEL`"
+expect_contains "remaining asset doc preserved" "asset/howto/guide.md" "${out}"
+expect_eq "legacy API doc pruned" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM docs WHERE title = 'legacy api as docs';"`"
+
+echo "OK"

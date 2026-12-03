@@ -1,0 +1,138 @@
+#! /usr/bin/env bash
+#
+# Result dedupe: one row per document, while every matching chunk adds to
+# the document score.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-dedupe.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+LOG="${TMP}/requests.log"
+MAP="${TMP}/map.json"
+
+export MULLE__SEARCH_CHUNK_MIN=200
+export MULLE__SEARCH_CHUNK_MAX=1200
+export MULLE__SEARCH_CHUNK_OVERLAP=200
+
+mkdir -p "${PROJECT}/dox"
+
+repeat_words()
+{
+   local word="$1"
+   local count="$2"
+   local out=""
+   local i=1
+
+   while [ "${i}" -le "${count}" ]
+   do
+      out="${out}${word} "
+      i=$((i + 1))
+   done
+   printf '%s' "${out}"
+}
+
+{
+   i=1
+   while [ "${i}" -le 4 ]
+   do
+      printf 'MULTI_MARK paragraph %d: %s zebra.\n\n' \
+         "${i}" "`repeat_words filler 150`"
+      i=$((i + 1))
+   done
+} > "${PROJECT}/dox/multi.md"
+
+printf 'SINGLE_MARK %s zebra.\n' "`repeat_words filler 100`" \
+   > "${PROJECT}/dox/single.md"
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+
+chunks="`sqlite3 "${DB}" "
+   SELECT count(*) FROM chunks c JOIN docs d ON d.id = c.doc_id
+    WHERE d.title = 'multi.md';"`"
+[ "${chunks}" -ge 4 ] || fail "multi.md produced only ${chunks} chunks"
+
+count_rows()
+{
+   local out="$1"
+   if [ -z "${out}" ]
+   then
+      printf '0'
+   else
+      printf '%s\n' "${out}" | wc -l
+   fi
+}
+
+count_title()
+{
+   local out="$1"
+   local title="$2"
+   printf '%s\n' "${out}" | cut -d'|' -f1 | grep -c "^${title}\$" || true
+}
+
+first_title()
+{
+   printf '%s\n' "$1" | sed -n '1p' | cut -d'|' -f1
+}
+
+#
+# BM25: four matching chunks in multi.md outweigh one in single.md, but only
+# one multi.md row is printed.
+#
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 zebra)"
+expect_eq "bm25 rows are documents" "2" "`count_rows "${out}"`"
+expect_eq "bm25 multi first" "multi.md" "`first_title "${out}"`"
+expect_eq "bm25 multi printed once" "1" "`count_title "${out}" multi.md`"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 1 zebra)"
+expect_eq "bm25 limit applies to documents" "1" "`count_rows "${out}"`"
+
+json="$("${SEARCH}" query --db "${DB}" --no-rerank --json --limit 10 zebra)"
+printf '%s' "${json}" | jq -e 'length == 2' >/dev/null \
+   || fail "bm25 json is not one row per document: ${json}"
+printf '%s' "${json}" | jq -e '[.[].relpath] | unique | length == 2' >/dev/null \
+   || fail "bm25 json repeats a document: ${json}"
+printf '%s' "${json}" | jq -e '.[0].title == "multi.md"' >/dev/null \
+   || fail "bm25 json put the wrong document first: ${json}"
+
+#
+# Rerank: all multi.md chunks are close to the query and still produce a
+# single, higher-scoring document row.
+#
+cat > "${MAP}" <<'EOF'
+[
+   {"contains": "MULTI_MARK", "vec": [1.0, 0.0]},
+   {"contains": "SINGLE_MARK", "vec": [0.0, 1.0]},
+   {"contains": "zebra", "vec": [1.0, 0.0]}
+]
+EOF
+
+start_fake_ollama map "${LOG}" "${MAP}"
+"${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" >/dev/null 2>&1
+
+expect_eq "vectors" "5" "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE model = 'test-model';"`"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 10 zebra)"
+expect_eq "rerank rows are documents" "2" "`count_rows "${out}"`"
+expect_eq "rerank multi first" "multi.md" "`first_title "${out}"`"
+expect_eq "rerank multi printed once" "1" "`count_title "${out}" multi.md`"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 1 zebra)"
+expect_eq "rerank limit applies to documents" "1" "`count_rows "${out}"`"
+
+json="$("${SEARCH}" query --db "${DB}" --model test-model --url "${OLLAMA_URL}" --json --limit 10 zebra)"
+printf '%s' "${json}" | jq -e 'length == 2' >/dev/null \
+   || fail "rerank json is not one row per document: ${json}"
+printf '%s' "${json}" | jq -e '[.[].relpath] | unique | length == 2' >/dev/null \
+   || fail "rerank json repeats a document: ${json}"
+printf '%s' "${json}" | jq -e '.[0].rank > .[1].rank' >/dev/null \
+   || fail "rerank json ranks are not descending: ${json}"
+
+echo "OK"

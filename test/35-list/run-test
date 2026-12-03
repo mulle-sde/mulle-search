@@ -1,0 +1,54 @@
+#! /usr/bin/env bash
+#
+# List: document selectors and kind filtering.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-list.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+
+mkdir -p "${PROJECT}/dox"
+
+cat > "${PROJECT}/README.md" <<'MARKDOWN'
+# Root
+
+alpha
+MARKDOWN
+
+cat > "${PROJECT}/dox/a.md" <<'MARKDOWN'
+# A
+
+zebra
+MARKDOWN
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+
+out="$("${SEARCH}" list --db "${DB}")"
+expect_contains "list README" "docs:global:README.md" "${out}"
+expect_contains "list dox" "docs:global:dox/a.md" "${out}"
+expect_eq "list document count" "2" "`printf '%s\n' "${out}" | wc -l`"
+
+out="$("${SEARCH}" list --db "${DB}" --kind docs)"
+expect_contains "list docs kind" "docs:global:README.md" "${out}"
+
+out="$("${SEARCH}" list --db "${DB}" --kind docs --kind howto)"
+expect_contains "repeated kind is additive" "docs:global:README.md" "${out}"
+
+out="$("${SEARCH}" list --db "${DB}" --kind howto)"
+expect_eq "list howto kind excludes docs" "" "${out}"
+
+path="$("${SEARCH}" locate --db "${DB}" docs:global:README.md)"
+expect_eq "listed selector locates" "${PROJECT}/README.md" "${path}"
+
+run_expect_fail "list missing index fails" "does not exist" \
+   "${SEARCH}" list --db "${TMP}/missing.db"
+
+echo "OK"

@@ -1,0 +1,90 @@
+#! /usr/bin/env bash
+#
+# Standalone howtos: add a generated howto corpus or one markdown file as
+# kind "howto", with an optional BRAIN.md prefix for the selector.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-howto.XXXXXX")"
+trap cleanup_test EXIT
+
+HOWTO="${TMP}/de-re-nsthread/howto"
+DB="${TMP}/index.db"
+
+mkdir -p "${HOWTO}/coder/intro"
+
+cat > "${HOWTO}/BRAIN.md" <<'EOF'
+---
+x-brain-manifest: 1
+brain: de-re-nsthread
+summary: "How to use NSThreads with MulleObjC."
+toc: TOC.md
+---
+# De Re NSThread
+EOF
+
+cat > "${HOWTO}/TOC.md" <<'EOF'
+| ID | Title | What it covers |
+|---|---|---|
+| coder/intro | Intro | Thread basics |
+EOF
+
+cat > "${HOWTO}/coder/intro/index.md" <<'EOF'
+---
+title: "Intro"
+role: coder
+topic: intro
+member: index
+summary: "What a thread is and what NSThread adds."
+keywords: threads, nsthread
+---
+HOWTO_ADD_SENTINEL A thread is one sequence of execution.
+EOF
+
+"${SEARCH}" add --db "${DB}" --kind howto --global "${HOWTO}" >/dev/null 2>&1
+
+expect_eq "howto source" "howto|de-re-nsthread|global" \
+   "`sqlite3 "${DB}" "SELECT kind || '|' || name || '|' || visibility FROM sources;"`"
+expect_eq "howto kind ref and title" "howto|de-re-nsthread/coder/intro|Intro" \
+   "`sqlite3 "${DB}" "SELECT d.kind || '|' || l.ref || '|' || d.title FROM docs d JOIN locations l ON l.doc_id = d.id;"`"
+expect_eq "manifest and toc are not documents" "1" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM docs;"`"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank HOWTO_ADD_SENTINEL)"
+expect_contains "howto result row" \
+   "Intro|de-re-nsthread/coder/intro|howto|" \
+   "${out}"
+expect_contains "howto summary is searchable" \
+   "What a thread is" \
+   "${out}"
+
+human="$("${SEARCH}" query --db "${DB}" --no-rerank HOWTO_ADD_SENTINEL)"
+expect_contains "howto selector includes brain" \
+   "howto:de-re-nsthread/coder/intro" \
+   "${human}"
+
+expect_eq "howto locate" "${HOWTO}/coder/intro/index.md" \
+   "`"${SEARCH}" locate --db "${DB}" howto:de-re-nsthread/coder/intro`"
+
+expect_contains "howto list" "howto:de-re-nsthread/coder/intro" \
+   "`"${SEARCH}" list --db "${DB}" --kind howto`"
+
+FILE="${TMP}/standalone.md"
+cat > "${FILE}" <<'EOF'
+---
+title: "Standalone"
+keywords: standalone
+---
+STANDALONE_HOWTO_SENTINEL
+EOF
+
+"${SEARCH}" add --db "${DB}" --kind howto --global "${FILE}" >/dev/null 2>&1
+human="$("${SEARCH}" query --db "${DB}" --no-rerank STANDALONE_HOWTO_SENTINEL)"
+expect_contains "standalone howto uses file ref" "howto:standalone" "${human}"
+
+echo "OK"

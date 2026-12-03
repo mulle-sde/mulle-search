@@ -1,0 +1,86 @@
+#! /usr/bin/env bash
+#
+# Vector search: sqlite-vec retrieves candidates independently of BM25.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+VEC="${MULLE_SEARCH_SQLITE_VEC:-${MULLE__SEARCH_SQLITE_VEC:-}}"
+if [ -z "${VEC}" ] || [ ! -f "${VEC}" ]
+then
+   echo "OK (skipped: set MULLE_SEARCH_SQLITE_VEC to a sqlite-vec extension)"
+   exit 0
+fi
+
+export MULLE_SEARCH_SQLITE_VEC="${VEC}"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-vector.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+LOG="${TMP}/requests.log"
+MAP="${TMP}/map.json"
+
+mkdir -p "${PROJECT}/dox"
+
+printf 'lexical alpha alpha alpha\n' > "${PROJECT}/README.md"
+printf 'memory-mapped file access\n' > "${PROJECT}/dox/semantic.md"
+
+cat > "${MAP}" <<'EOF'
+[
+   {"contains": "semantic.md", "vec": [1.0, 0.0]},
+   {"contains": "README.md", "vec": [0.0, 1.0]},
+   {"contains": "CONCEPTUAL", "vec": [1.0, 0.0]},
+   {"contains": "alpha", "vec": [0.0, 1.0]}
+]
+EOF
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+start_fake_ollama map "${LOG}" "${MAP}"
+
+"${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" >/dev/null 2>&1
+
+expect_eq "vec index built" "2" \
+   "`sqlite3 -cmd \".load \\\"${VEC}\\\"\" "${DB}" "SELECT count(*) FROM chunk_vec;"`"
+
+out="$("${SEARCH}" status --db "${DB}" --model test-model --url "${OLLAMA_URL}" 2>&1 | sed 's/[[:space:]][[:space:]]*/ /g')"
+expect_contains "status chunks" "Chunks: 2 (2 vectorized)" "${out}"
+expect_contains "status sqlite-vec" "sqlite-vec: available" "${out}"
+expect_contains "status full vector search" "Search: textual plus vector KNN" "${out}"
+
+out="$("${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" 2>&1)"
+expect_contains "incremental embed" "All chunks already have vectors" "${out}"
+expect_eq "vec index remains" "2" \
+   "`sqlite3 -cmd \".load \\\"${VEC}\\\"\" "${DB}" "SELECT count(*) FROM chunk_vec;"`"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 3 --vector-n 1 CONCEPTUAL)"
+expect_contains "vector-only result" "semantic.md|" "${out}"
+expect_not_contains "vector-only result excludes lexical doc" "README.md|" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 3 alpha)"
+expect_contains "bm25+vector result" "README.md|" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 3 alpha CONCEPTUAL)"
+expect_contains "default OR includes lexical" "README.md|" "${out}"
+expect_contains "default OR includes vector" "semantic.md|" "${out}"
+
+err="${TMP}/err-required"
+out="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --limit 3 +alpha CONCEPTUAL 2>"${err}")"
+expect_contains "required term keeps lexical" "README.md|" "${out}"
+expect_not_contains "required term filters vector-only" "semantic.md|" "${out}"
+expect_not_contains "required filtering is not an impairment" "No in-scope vector candidates" "`cat "${err}"`"
+
+err="${TMP}/err"
+out="`MULLE_SEARCH_SQLITE_VEC=/nonexistent \
+   "${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" \
+      --limit 3 alpha 2>"${err}"`"
+expect_contains "missing sqlite-vec is visible" "sqlite-vec unavailable" "`cat "${err}"`"
+expect_contains "missing sqlite-vec uses semantic rerank" "README.md|" "${out}"
+expect_contains "missing sqlite-vec warns about rerank only" "semantic rerank only" "`cat "${err}"`"
+
+echo "OK"

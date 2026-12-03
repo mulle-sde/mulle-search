@@ -1,0 +1,51 @@
+#! /usr/bin/env bash
+#
+# Run every mulle-search test directory.
+#
+
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TEST_DIR="${ROOT}/test"
+
+export MULLE_SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+export MULLE_SEARCH_SQLITE_VEC="${MULLE_SEARCH_SQLITE_VEC:-/nonexistent/sqlite-vec/vec0.so}"
+
+pattern="${1:-*}"
+failed=0
+ran=0
+
+for directory in "${TEST_DIR}"/${pattern}
+do
+   [ -d "${directory}" ] || continue
+   [ -x "${directory}/run-test" ] || continue
+
+   ran=$((ran + 1))
+
+   if ! (
+      unset MULLE_VIRTUAL_ROOT MULLE_VIRTUAL_ROOT_ID
+      unset MULLE_ENV_SHARE_DIR MULLE_ENV_ETC_DIR MULLE_SDE_LIBEXEC_DIR
+      unset MULLE__SEARCH_LIBEXEC_DIR
+      unset MULLE__SEARCH_EMBED_URL MULLE__SEARCH_EMBED_MODEL MULLE__SEARCH_EMBED_BATCH
+      unset MULLE__SEARCH_CHUNK_MIN MULLE__SEARCH_CHUNK_MAX MULLE__SEARCH_CHUNK_OVERLAP
+      unset MULLE__SEARCH_RRF_K MULLE_BRAIN_HOME
+      cd "${directory}" && ./run-test
+   )
+   then
+      failed=$((failed + 1))
+   fi
+done
+
+if [ "${ran}" -eq 0 ]
+then
+   echo "No tests matched '${pattern}'" >&2
+   exit 1
+fi
+
+if [ "${failed}" -ne 0 ]
+then
+   echo "${failed} test(s) failed" >&2
+   exit 1
+fi
+
+echo "OK"

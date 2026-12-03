@@ -1,0 +1,77 @@
+#! /usr/bin/env bash
+#
+# Human output is a ranked list with kind and source tags. --plain and
+# --json stay machine-readable.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-grouping.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+
+mkdir -p "${PROJECT}/dox"
+printf 'seed document\n' > "${PROJECT}/README.md"
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+
+SOURCE_ID="`sqlite3 "${DB}" "SELECT id FROM sources LIMIT 1;"`"
+
+sqlite3 "${DB}" <<SQL
+INSERT INTO docs (sha, title, kind, updated_at)
+   VALUES ('sha-howto', 'Howto title', 'howto', datetime('now'));
+INSERT INTO chunks (doc_id, ordinal, title, text)
+   SELECT id, 0, 'Howto title', 'GROUP_SENTINEL howto body'
+     FROM docs WHERE sha = 'sha-howto';
+INSERT INTO locations (doc_id, source_id, origin, ref, relpath, mtime_ns, size)
+   SELECT d.id, ${SOURCE_ID}, 'test', 'brain/role/topic', 'brain/role/topic', 0, 0
+     FROM docs d WHERE d.sha = 'sha-howto';
+
+INSERT INTO docs (sha, title, kind, updated_at)
+   VALUES ('sha-api', 'mulle-core API', 'api', datetime('now'));
+INSERT INTO chunks (doc_id, ordinal, title, text)
+   SELECT id, 0, 'mulle-core API', 'GROUP_SENTINEL api body'
+     FROM docs WHERE sha = 'sha-api';
+INSERT INTO locations (doc_id, source_id, origin, ref, relpath, mtime_ns, size)
+   SELECT d.id, ${SOURCE_ID}, 'test', 'mulle-core', 'mulle-core', 0, 0
+     FROM docs d WHERE d.sha = 'sha-api';
+SQL
+
+out="$("${SEARCH}" query --db "${DB}" --no-rerank --limit 10 GROUP_SENTINEL)"
+expect_contains "howto selector" "howto:brain/role/topic" "${out}"
+expect_contains "api selector" "api:mulle-core" "${out}"
+expect_not_contains "old group headers are gone" "next:" "${out}"
+expect_not_contains "old scope tags are gone" "[howto /" "${out}"
+
+expect_eq "howto locate" "test" \
+   "$("${SEARCH}" locate --db "${DB}" howto:brain/role/topic)"
+expect_eq "api locate" "test" \
+   "$("${SEARCH}" locate --db "${DB}" api:mulle-core)"
+
+filtered="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --howto GROUP_SENTINEL)"
+expect_contains "howto kind filter" "brain/role/topic" "${filtered}"
+expect_not_contains "howto kind filter excludes api" "mulle-core" "${filtered}"
+filtered="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --api GROUP_SENTINEL)"
+expect_contains "api kind filter" "mulle-core" "${filtered}"
+expect_not_contains "api kind filter excludes howto" "brain/role/topic" "${filtered}"
+
+howto_line="`printf '%s\n' "${out}" | grep -n '^howto:brain/role/topic$' | cut -d: -f1`"
+api_line="`printf '%s\n' "${out}" | grep -n '^api:mulle-core$' | cut -d: -f1`"
+[ "${howto_line}" -lt "${api_line}" ] || fail "results are not in relevance order"
+
+plain="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 GROUP_SENTINEL)"
+expect_contains "plain keeps rows" "Howto title|brain/role/topic|howto|" "${plain}"
+expect_not_contains "plain has no headers" "next:" "${plain}"
+
+json="$("${SEARCH}" query --json --db "${DB}" --no-rerank --limit 10 GROUP_SENTINEL)"
+printf '%s' "${json}" | jq -e 'length == 2' >/dev/null \
+   || fail "json should stay a flat two-row array: ${json}"
+printf '%s' "${json}" | jq -e '[.[].kind] | sort == ["api", "howto"]' >/dev/null \
+   || fail "json kinds are unexpected: ${json}"
+
+echo "OK"

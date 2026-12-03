@@ -1,0 +1,64 @@
+# mulle-sde project
+
+This file is the project's facts and command map. Re-read it after a compaction
+instead of guessing. `mulle-sde howto` is the manual, `mulle-sde api` the API
+reference, `mulle-sde code` finds code.
+
+## Situation → command
+
+| If you need to ... | Run |
+| --- | --- |
+| which howto applies | `mulle-sde howto apropos "<words>"` |
+| list/read a howto | `mulle-sde howto list` / `mulle-sde howto show <role/topic>` |
+| the coding style | `mulle-sde howto show --keyword styleguide --keyword "$(mulle-sde env get PROJECT_DIALECT)"` |
+| find an API | `mulle-sde api apropos "<words>"`, `mulle-sde api cat <lib>` |
+| find a symbol | `mulle-sde code search <sym>` / `mulle-sde code symbol --dependencies` |
+| who calls it | `mulle-sde code callers <sym>` |
+| add a source file | `mulle-sde add src/foo.<ext>` (auto-reflects) |
+| files added/removed/renamed | `mulle-sde reflect` BEFORE check/craft |
+| fast syntax/type check | `mulle-sde check` (no link, ~1s) |
+| linked binary | `mulle-sde craft` (`-g` rebuild, `--clean` first) |
+| run it | `mulle-sde run` |
+| build log | `mulle-sde log`, then `mulle-sde log <step>` |
+| build seems stale | `mulle-sde verify` |
+| editing shell code | `mulle-bashfunctions toc` first |
+
+## Hard rules
+
+- No destructive git (`revert`, `checkout`, `reset`, `clean`): it destroys work.
+- Do not bypass `mulle-sde` for the build: no `cmake`, `make`, manual compiler
+  calls, or hand-edited generated files.
+- `VARIABLE=val mulle-sde ...` is dropped (env is rebuilt). Use `-DKEY=VAL`:
+  `mulle-sde -DCFLAGS="-DX=1" craft`, `mulle-sde -DCC=tcc craft`.
+- Do not switch vibecoding off to get unstuck. Ask the user.
+- Craft/build failed? Read `mulle-sde log` and `mulle-sde <cmd> help`. Never
+  re-run a build just to read or grep its output.
+- Avoid pipes like `cmd | head/grep/tail`: they hide the exit status and truncate
+  mid-line, inviting a re-run. Redirect to a file once, then read/grep that
+  file: `mulle-sde craft >/tmp/craft.txt 2>&1; grep ... /tmp/craft.txt`.
+
+## Done means verified
+
+`check` (or `craft` if you need a binary), read `log` for your errors, run/test
+the changed behavior, inspect a real artifact for visual output. State what you
+could not verify. A compile alone is not proof.
+## Executable
+
+mulle-sde cannot see that a dependency's sources or headers changed.
+After edits to dependencies run `mulle-sde recraft` (main project, demo) or
+`mulle-sde retest` (test project) before trusting a build, a run, or a new
+header/symbol. Assuming a dependency edit appears by itself is the number one
+time waster.
+
+
+If `test/` exists it is an isolated mulle-sde project — build and run tests
+there, never with a bare `craft`:
+
+```bash
+mulle-sde test craft
+mulle-sde test run      # compares against .stdout goldens
+mulle-sde retest        # after dependency edits: tidy refetch+rebuild, expensive
+```
+
+The test project cannot see main-project or dependency edits either — `retest`
+is required there.

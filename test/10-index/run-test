@@ -1,0 +1,185 @@
+#! /usr/bin/env bash
+#
+# Indexing: file selection, chunking, dedup, stale replacement, pruning,
+# schema gate, dry-run, and default database path.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-index.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+
+export MULLE__SEARCH_CHUNK_MIN=200
+export MULLE__SEARCH_CHUNK_MAX=1200
+export MULLE__SEARCH_CHUNK_OVERLAP=200
+
+repeat_words()
+{
+   local word="$1"
+   local count="$2"
+   local out=""
+   local i=1
+
+   while [ "${i}" -le "${count}" ]
+   do
+      out="${out}${word} "
+      i=$((i + 1))
+   done
+   printf '%s' "${out}"
+}
+
+mkdir -p "${PROJECT}/dox" "${PROJECT}/src"
+
+cat > "${PROJECT}/README.md" <<'EOF'
+---
+title: frontmatter is not stripped for files
+---
+# Root
+
+DUP_SENTINEL root body.
+
+alpha beta gamma delta.
+EOF
+
+{
+   printf '# Long\n\n'
+   i=1
+   while [ "${i}" -le 8 ]
+   do
+      printf 'Paragraph %d: %s\n\n' "${i}" "`repeat_words LONGWORD 80`"
+      i=$((i + 1))
+   done
+} > "${PROJECT}/dox/long.md"
+
+{
+   printf '%s TAILMARKER\n\n' "`repeat_words PADWORD 120`"
+   printf '%s\n' "`repeat_words SECONDWORD 60`"
+} > "${PROJECT}/dox/tail.md"
+
+cp "${PROJECT}/README.md" "${PROJECT}/dox/same.md"
+
+cat > "${PROJECT}/dox/edit.md" <<'EOF'
+# Edit
+
+EDIT_OLD_SENTINEL before the edit.
+EOF
+
+printf 'OTHERROOT_SENTINEL ignored.\n' > "${PROJECT}/other.md"
+printf 'NESTED_SENTINEL ignored.\n' > "${PROJECT}/src/nested.md"
+
+query_db()
+{
+   "${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 50 "$@"
+}
+
+count()
+{
+   sqlite3 "${DB}" "SELECT count(*) FROM $1;"
+}
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+
+expect_eq "dedup docs" "4" "`count docs`"
+expect_eq "locations" "5" "`count locations`"
+
+out="`query_db OTHERROOT_SENTINEL`"
+expect_eq "root non-README ignored" "" "${out}"
+out="`query_db NESTED_SENTINEL`"
+expect_eq "src markdown ignored" "" "${out}"
+
+out="`query_db DUP_SENTINEL`"
+expect_contains "dedup searchable" "README.md|README.md|dox|" "${out}"
+
+out="`sqlite3 "${DB}" "SELECT count(*) FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE d.title = 'long.md';"`"
+[ "${out}" -ge 3 ] || fail "long document produced only ${out} chunks"
+
+out="`sqlite3 "${DB}" "SELECT max(length(text)) FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE d.title = 'long.md';"`"
+[ "${out}" -le 1402 ] || fail "chunk exceeds max+overlap: ${out}"
+
+out="`sqlite3 "${DB}" "SELECT count(*) FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE d.title = 'tail.md';"`"
+expect_eq "tail chunks" "2" "${out}"
+
+out="`sqlite3 "${DB}" "SELECT text FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE d.title = 'tail.md' AND c.ordinal = 1;"`"
+expect_contains "overlap tail" "TAILMARKER" "${out:0:300}"
+
+before="`count docs`/`count chunks`/`count locations`"
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+after="`count docs`/`count chunks`/`count locations`"
+expect_eq "unchanged re-index" "${before}" "${after}"
+
+rm "${PROJECT}/README.md"
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+expect_eq "shared doc survives one deletion" "4" "`count docs`"
+expect_eq "shared doc location removed" "4" "`count locations`"
+out="`query_db DUP_SENTINEL`"
+expect_contains "shared doc canonical location" "README.md|dox/same.md|dox|" "${out}"
+
+cat > "${PROJECT}/dox/edit.md" <<'EOF'
+# Edit
+
+EDIT_NEW_SENTINEL after the edit.
+EOF
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+out="`query_db EDIT_NEW_SENTINEL`"
+expect_contains "edited file indexed" "edit.md|dox/edit.md|dox|" "${out}"
+out="`query_db EDIT_OLD_SENTINEL`"
+expect_eq "stale content removed" "" "${out}"
+expect_eq "edit replacements stay unique" "4" "`count docs`"
+
+rm "${PROJECT}/dox/same.md"
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+expect_eq "dedup doc pruned" "3" "`count docs`"
+expect_eq "dedup locations pruned" "3" "`count locations`"
+out="`query_db DUP_SENTINEL`"
+expect_eq "deleted dedup doc unsearchable" "" "${out}"
+
+ADD="${TMP}/add"
+ADB="${TMP}/add.db"
+mkdir -p "${ADD}/nested" "${ADD}/api/toc"
+printf '# Added\n\nADDED_SENTINEL\n' > "${ADD}/added.md"
+printf '# Nested\n\nNESTED_ADDED_SENTINEL\n' > "${ADD}/nested/nested.md"
+printf '# API\n\nADDED_API_SENTINEL\n' > "${ADD}/api/toc/index.md"
+printf '# Single\n\nSINGLE_ADDED_SENTINEL\n' > "${TMP}/single.md"
+
+"${SEARCH}" add --all --db "${ADB}" "${ADD}" >/dev/null 2>&1
+expect_eq "all directory docs" "2" \
+   "`sqlite3 "${ADB}" "SELECT count(*) FROM docs WHERE kind = 'dox';"`"
+expect_eq "all directory excludes api" "0" \
+   "`sqlite3 "${ADB}" "SELECT count(*) FROM docs WHERE kind = 'api';"`"
+
+run_expect_fail "docs API file refused" "must be added with --kind api" \
+   "${SEARCH}" add --db "${ADB}" "${ADD}/api/toc/index.md"
+
+"${SEARCH}" add --db "${ADB}" "${TMP}/single.md" >/dev/null 2>&1
+expect_eq "single docs file" "3" \
+   "`sqlite3 "${ADB}" "SELECT count(*) FROM docs WHERE kind = 'dox';"`"
+
+"${SEARCH}" add --kind api --repo added --db "${ADB}" "${ADD}/api/toc/index.md" >/dev/null 2>&1
+expect_eq "explicit api file" "1" \
+   "`sqlite3 "${ADB}" "SELECT count(*) FROM docs WHERE kind = 'api';"`"
+
+sqlite3 "${DB}" "UPDATE meta SET value = '3' WHERE key = 'schema_version';"
+run_expect_fail "schema gate" "schema 3, need 5" \
+   "${SEARCH}" add --db "${DB}" "${PROJECT}"
+
+"${SEARCH}" add --rebuild --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+expect_eq "rebuild docs" "3" "`count docs`"
+expect_eq "rebuild schema" "5" "`sqlite3 "${DB}" "SELECT value FROM meta WHERE key = 'schema_version';"`"
+
+"${SEARCH}" add --dry-run --db "${TMP}/dry.db" "${PROJECT}" >/dev/null 2>&1
+expect_no_file "dry-run creates no database" "${TMP}/dry.db"
+
+mkdir -p "${TMP}/home"
+HOME="${TMP}/home" "${SEARCH}" add "${PROJECT}" >/dev/null 2>&1
+expect_file "default database" "${TMP}/home/.mulle/var/docsearch/index.db"
+out="`HOME="${TMP}/home" "${SEARCH}" query --plain --no-rerank LONGWORD`"
+expect_contains "default database query" "long.md" "${out}"
+
+echo "OK"

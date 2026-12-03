@@ -1,0 +1,153 @@
+#! /usr/bin/env mulle-bash
+#
+# shellcheck shell=bash
+#
+
+
+[ "${TRACE}" = 'YES' -o "${MULLE__SEARCH_TRACE}" = 'YES' ] \
+&& set -x  \
+&& : "$0" "$@"
+
+
+#
+# Versioning of this script
+#
+MULLE_EXECUTABLE_VERSION="0.0.0"
+
+
+#
+# This step sets up our "library" scheme, for having commands in separate
+# files, that can be included by other scripts as well.
+#
+# Determine location of own libexec directory. Which is `src` in development
+# and ../libexec when deployed. MULLE_EXECUTABLE needs to be defined for this.
+# (Which is done by mulle-bash)
+#
+
+if [ -z "${MULLE__SEARCH_LIBEXEC_DIR}" ]
+then
+   r_get_libexec_dir "${MULLE_EXECUTABLE}" "mulle-search" "mulle-search-index.sh"
+   MULLE__SEARCH_LIBEXEC_DIR="${RVAL}"
+fi
+
+
+
+search::print_flags()
+{
+   echo "   -f          : force operation"
+
+   options_technical_flags_usage "       : "
+}
+
+
+search::usage()
+{
+   [ $# -ne 0 ] && log_error "$*"
+
+   cat <<EOF >&2
+Usage:
+   ${MULLE_USAGE_NAME} [flags] <command> [options]
+
+   ${MULLE_USAGE_NAME} does something
+
+Flags:
+EOF
+   search::print_flags | LC_ALL=C sort >&2
+
+
+   cat <<EOF >&2
+
+ Commands:
+    add         : add markdown documents to the search database
+    create      : create an empty search database
+    doctor      : diagnose database, vector, and embedding setup
+    embed       : alias for index
+    index       : add vectors for chunks that do not have any
+    libexec-dir : get path to library directory
+    list        : list searchable document selectors
+    locate      : resolve a search selector to an absolute file path
+    query       : full-text search over the database (textual + vector)
+    status      : show database, chunk, and vector state
+    version     : get version information
+
+      (Options are command specific. Use ${MULLE_USAGE_NAME} <command> -h for help.)
+EOF
+   exit 1
+}
+
+
+search::main()
+{
+   #
+   # simple option handling
+   #
+   while [ $# -ne 0 ]
+   do
+      if options_technical_flags "$1"
+      then
+         shift
+         continue
+      fi
+
+      case "$1" in
+         -f|--force)
+            MULLE_FLAG_MAGNUM_FORCE='YES'
+         ;;
+
+         -h*|--help|help)
+            search::usage
+         ;;
+
+         --version)
+            printf "%s\n" "${MULLE_EXECUTABLE_VERSION}"
+            exit 0
+         ;;
+
+         -*)
+            search::usage "Unknown option \"$1\""
+         ;;
+
+         *)
+            break
+         ;;
+      esac
+
+      shift
+   done
+
+   options_setup_trace "${MULLE_TRACE}"
+
+   local cmd="$1"
+   [ $# -eq 0 ] || shift
+
+   case "${cmd}" in
+      'libexec-dir')
+         printf "%s\n" "${MULLE__SEARCH_LIBEXEC_DIR}"
+         exit 0
+      ;;
+
+      'version')
+         printf "%s\n" "${MULLE_EXECUTABLE_VERSION}"
+         exit 0
+      ;;
+
+      "")
+         search::usage
+      ;;
+
+      *)
+         # add commands simply by creating new files
+         if [ ! -f "${MULLE__SEARCH_LIBEXEC_DIR}/mulle-search-${cmd}.sh" ]
+         then
+            search::usage "Unknown command \"${cmd}\""
+         fi
+
+         . "${MULLE__SEARCH_LIBEXEC_DIR}/mulle-search-${cmd}.sh"
+
+         search::${cmd}::main "$@"
+      ;;
+   esac
+}
+
+
+call_with_flags search::main "${MULLE__SEARCH_FLAGS}" "$@"

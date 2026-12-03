@@ -1,0 +1,164 @@
+#! /usr/bin/env bash
+#
+# Query: BM25 ordering, limits, JSON shape, snippets, and operator handling.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-query.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+
+mkdir -p "${PROJECT}/dox"
+
+cat > "${PROJECT}/README.md" <<'EOF'
+# Root
+
+alpha multi project
+zebra gamma
+
+snippet body.
+EOF
+
+printf 'zebra zebra zebra\n' > "${PROJECT}/dox/a.md"
+printf 'zebra\n' > "${PROJECT}/dox/b.md"
+printf 'multi project only\n' > "${PROJECT}/dox/multi.md"
+
+"${SEARCH}" add --db "${DB}" "${PROJECT}" >/dev/null 2>&1
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 zebra)"
+first="`printf '%s\n' "${out}" | sed -n '1p' | cut -d'|' -f1`"
+expect_eq "bm25 first" "a.md" "${first}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 1 zebra)"
+expect_eq "limit rows" "1" "`printf '%s\n' "${out}" | wc -l`"
+
+out="$("${SEARCH}" query --db "${DB}" --no-rerank --explain --limit 10 zebra)"
+expect_contains "explain shows score" "score=" "${out}"
+expect_contains "explain shows chunks" "chunks=" "${out}"
+expect_contains "explain shows term hits" "hits=zebra:3" "${out}"
+
+BIGPROJECT="${TMP}/bigproject"
+BIGDB="${TMP}/big.db"
+mkdir -p "${BIGPROJECT}/dox"
+printf 'needle needle needle needle needle needle needle needle needle needle\n' \
+   > "${BIGPROJECT}/dox/small.md"
+{
+   printf '# Big\n\n'
+   i=0
+   while [ "${i}" -lt 12 ]
+   do
+      printf 'needle filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler.\n\n'
+      i=$((i + 1))
+   done
+} > "${BIGPROJECT}/dox/big.md"
+MULLE__SEARCH_CHUNK_MIN=50 MULLE__SEARCH_CHUNK_MAX=200 \
+   "${SEARCH}" add --db "${BIGDB}" "${BIGPROJECT}" >/dev/null 2>&1
+big_chunks="`sqlite3 "${BIGDB}" \
+   "SELECT count(*) FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE d.title = 'big.md';"`"
+[ "${big_chunks}" -gt 1 ] || fail "big doc is not multi-chunk: ${big_chunks}"
+
+out="$("${SEARCH}" query --plain --db "${BIGDB}" --no-rerank --limit 10 needle)"
+first="`printf '%s\n' "${out}" | sed -n '1p' | cut -d'|' -f1`"
+expect_eq "chunk normalized ranking prefers small doc" "small.md" "${first}"
+
+out="$("${SEARCH}" query --db "${BIGDB}" --no-rerank --explain --limit 10 needle)"
+expect_contains "explain shows raw score" "raw=" "${out}"
+expect_contains "explain shows all matched chunks" "chunks=${big_chunks}/${big_chunks}" "${out}"
+
+BESTDB="${TMP}/bestchunk.db"
+BESTPROJECT="${TMP}/bestproject"
+mkdir -p "${BESTPROJECT}/dox"
+{
+   printf '# Doc\n\nFIRSTCHUNK needle filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler.\n\n'
+   printf 'SECONDCHUNK needle needle needle needle needle needle needle needle needle needle needle needle needle needle needle needle needle needle needle needle.\n'
+} > "${BESTPROJECT}/dox/doc.md"
+MULLE__SEARCH_CHUNK_MIN=50 MULLE__SEARCH_CHUNK_MAX=180 \
+MULLE__SEARCH_CHUNK_OVERLAP=0 \
+   "${SEARCH}" add --db "${BESTDB}" "${BESTPROJECT}" >/dev/null 2>&1
+
+out="$("${SEARCH}" query --db "${BESTDB}" --no-rerank --limit 1 needle)"
+expect_contains "best chunk uses numeric bm25" "SECONDCHUNK" "${out}"
+expect_not_contains "best chunk is not the last matching row" "FIRSTCHUNK" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --docs --limit 10 zebra)"
+expect_contains "docs filter finds docs" "a.md|" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --howto --limit 10 zebra)"
+expect_eq "howto filter excludes docs" "" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --kind docs --limit 10 zebra)"
+expect_contains "kind docs filter" "a.md|" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --kind docs --kind howto --limit 10 zebra)"
+expect_contains "repeated kind is additive" "a.md|" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 howto:zebra)"
+expect_eq "howto prefix excludes docs" "" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 docs:zebra)"
+expect_contains "docs prefix finds docs" "a.md|" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 'howto: docs:' zebra)"
+expect_contains "additive prefixes find docs" "a.md|" "${out}"
+
+json="$("${SEARCH}" query --db "${DB}" --no-rerank --json --limit 10 zebra)"
+printf '%s' "${json}" | jq -e 'type == "array" and length >= 3' >/dev/null \
+   || fail "json result is not a non-empty array: ${json}"
+printf '%s' "${json}" | jq -e '
+   .[0]
+   | has("title") and has("relpath") and has("kind")
+     and has("updated") and has("snip") and has("rank")
+   ' >/dev/null || fail "json result misses fields: ${json}"
+printf '%s' "${json}" | jq -e '.[0].kind == "dox"' >/dev/null \
+   || fail "json kind is not dox: ${json}"
+printf '%s' "${json}" | jq -e '.[0].updated | test("^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] ")' >/dev/null \
+   || fail "json updated has an unexpected format: ${json}"
+printf '%s' "${json}" | jq -e '[.[].snip | contains("\n")] | any | not' >/dev/null \
+   || fail "snippet still contains a newline: ${json}"
+printf '%s' "${json}" | jq -e '.[] | select(.title == "a.md") | .snip | contains("zebra")' >/dev/null \
+   || fail "snippet does not contain the match: ${json}"
+
+json="$("${SEARCH}" query --db "${DB}" --no-rerank --json --limit 1 zebra)"
+printf '%s' "${json}" | jq -e 'length == 1' >/dev/null \
+   || fail "json limit was not applied: ${json}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank multi-project)"
+expect_contains "embedded hyphen" "multi.md|" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 alpha zebra)"
+expect_contains "default OR includes alpha" "README.md|" "${out}"
+expect_contains "default OR includes zebra" "a.md|" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 +alpha zebra)"
+expect_contains "plus keeps required term" "README.md|" "${out}"
+expect_not_contains "plus excludes optional-only docs" "a.md|" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 +alpha +zebra)"
+expect_contains "two required terms match together" "README.md|" "${out}"
+expect_not_contains "two required terms exclude zebra-only" "a.md|" "${out}"
+expect_not_contains "two required terms exclude alpha-only" "multi.md|" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 '"multi project"')"
+expect_contains "quoted phrase" "multi.md|" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank multi -zebra)"
+expect_contains "negated term" "multi.md|" "${out}"
+expect_not_contains "negated term excludes zebra docs" "a.md|" "${out}"
+expect_not_contains "negated term excludes README" "README.md|" "${out}"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank -- -zebra)"
+expect_contains "leading minus degrades" "a.md|" "${out}"
+
+err="${TMP}/err"
+out="$("${SEARCH}" query --plain --db "${DB}" --url http://127.0.0.1:1 --limit 10 zebra 2>"${err}")"
+expect_not_contains "no vectors means no rerank attempt" "No query vector" "`cat "${err}"`"
+expect_not_contains "no vectors is normal textual search" "search results are impaired" "`cat "${err}"`"
+first="`printf '%s\n' "${out}" | sed -n '1p' | cut -d'|' -f1`"
+expect_eq "no vectors keeps bm25" "a.md" "${first}"
+
+err="${TMP}/err-no-rerank"
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 10 zebra 2>"${err}")"
+expect_not_contains "explicit no-rerank does not warn" "search results are impaired" "`cat "${err}"`"
+
+echo "OK"

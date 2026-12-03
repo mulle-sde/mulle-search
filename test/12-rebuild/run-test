@@ -1,0 +1,110 @@
+#! /usr/bin/env bash
+#
+# Schema rebuild: an older schema is never migrated; index asks for --rebuild.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-rebuild.XXXXXX")"
+trap cleanup_test EXIT
+
+PROJECT="${TMP}/project"
+DB="${TMP}/index.db"
+
+mkdir -p "${PROJECT}/dox"
+printf '# New\n\nNEW_SENTINEL body.\n' > "${PROJECT}/README.md"
+
+sqlite3 "${DB}" <<'SQL'
+CREATE TABLE sources (
+   id INTEGER PRIMARY KEY,
+   kind TEXT, name TEXT, root TEXT,
+   last_commit TEXT, state_hash TEXT, updated_at TEXT,
+   UNIQUE(kind, root));
+CREATE TABLE docs (
+   id INTEGER PRIMARY KEY,
+   sha TEXT UNIQUE, title TEXT, kind TEXT, updated_at TEXT);
+CREATE TABLE chunks (
+   id INTEGER PRIMARY KEY,
+   doc_id INTEGER, ordinal INTEGER, title TEXT, text TEXT,
+   UNIQUE(doc_id, ordinal));
+CREATE VIRTUAL TABLE docs_fts USING fts5(
+   title, text, content='chunks', content_rowid='id');
+CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+   INSERT INTO docs_fts (rowid, title, text)
+      VALUES (new.id, new.title, new.text);
+END;
+CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+   INSERT INTO docs_fts (docs_fts, rowid, title, text)
+      VALUES ('delete', old.id, old.title, old.text);
+END;
+CREATE TRIGGER chunks_au AFTER UPDATE ON chunks BEGIN
+   INSERT INTO docs_fts (docs_fts, rowid, title, text)
+      VALUES ('delete', old.id, old.title, old.text);
+   INSERT INTO docs_fts (rowid, title, text)
+      VALUES (new.id, new.title, new.text);
+END;
+CREATE TABLE locations (
+   id INTEGER PRIMARY KEY,
+   doc_id INTEGER, source_id INTEGER,
+   origin TEXT, ref TEXT, relpath TEXT,
+   mtime_ns INTEGER, size INTEGER,
+   UNIQUE(doc_id, source_id, relpath));
+CREATE TABLE aliases (
+   old_key TEXT PRIMARY KEY, doc_id INTEGER);
+CREATE TABLE chunk_vectors (
+   chunk_id INTEGER PRIMARY KEY,
+   model TEXT, dim INTEGER, vec TEXT);
+CREATE TABLE meta (
+   key TEXT PRIMARY KEY, value TEXT);
+
+INSERT INTO sources (id, kind, name, root, updated_at)
+   VALUES (1, 'dir', '/old', '/old', datetime('now'));
+INSERT INTO docs (id, sha, title, kind, updated_at)
+   VALUES (1, 'legacy-sha', 'legacy.md', 'dox', datetime('now'));
+INSERT INTO chunks (id, doc_id, ordinal, title, text)
+   VALUES (1, 1, 0, 'legacy.md', 'LEGACY_SENTINEL body');
+INSERT INTO locations (doc_id, source_id, origin, ref, relpath, mtime_ns, size)
+   VALUES (1, 1, '/old/legacy.md', 'legacy.md', 'legacy.md', 0, 0);
+INSERT INTO chunk_vectors (chunk_id, model, dim, vec)
+   VALUES (1, 'test-model', 2, '[1,0]');
+INSERT INTO meta (key, value) VALUES ('schema_version', '4');
+SQL
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank LEGACY_SENTINEL)"
+expect_contains "unscoped query works before rebuild" "legacy.md|legacy.md|dox|" "${out}"
+run_expect_fail "scoped query needs rebuild" "schema 4" \
+   "${SEARCH}" query --plain --db "${DB}" --no-rerank --repo alpha NEW_SENTINEL
+
+run_expect_fail "index refuses older schema" "add --rebuild" \
+   "${SEARCH}" add --db "${DB}" --repo alpha "${PROJECT}"
+
+expect_eq "schema was not migrated" "4" \
+   "`sqlite3 "${DB}" "SELECT value FROM meta WHERE key = 'schema_version';"`"
+expect_eq "legacy document kept" "1" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM docs WHERE sha = 'legacy-sha';"`"
+expect_eq "legacy chunk kept" "1" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunks WHERE id = 1;"`"
+expect_eq "legacy vector kept" "1" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunk_vectors WHERE chunk_id = 1;"`"
+expect_eq "new document not indexed" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM docs WHERE title = 'README.md';"`"
+
+"${SEARCH}" add --rebuild --db "${DB}" --repo alpha "${PROJECT}" >/dev/null 2>&1
+
+expect_eq "schema version" "5" \
+   "`sqlite3 "${DB}" "SELECT value FROM meta WHERE key = 'schema_version';"`"
+expect_eq "new source is repo scoped" "alpha|repo" \
+   "`sqlite3 "${DB}" "SELECT repo || '|' || visibility FROM sources WHERE root = '${PROJECT}';"`"
+expect_eq "legacy document gone" "0" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM docs WHERE sha = 'legacy-sha';"`"
+expect_eq "new document indexed" "1" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM docs WHERE title = 'README.md';"`"
+
+out="$("${SEARCH}" query --plain --db "${DB}" --no-rerank --repo alpha NEW_SENTINEL)"
+expect_contains "new document searchable" "README.md|README.md|dox|" "${out}"
+
+echo "OK"

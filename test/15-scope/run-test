@@ -1,0 +1,106 @@
+#! /usr/bin/env bash
+#
+# Repo scope: global sources are always visible; repo sources only when the
+# caller passes --repo. Content-addressed docs can carry several repo tags.
+#
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SEARCH="${MULLE_SEARCH:-${ROOT}/mulle-search}"
+. "${ROOT}/test/lib/testlib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/mulle-search-scope.XXXXXX")"
+trap cleanup_test EXIT
+
+A="${TMP}/alpha"
+B="${TMP}/beta"
+G="${TMP}/global"
+DB="${TMP}/index.db"
+
+mkdir -p "${A}/dox" "${B}/dox" "${G}/dox"
+
+printf '# Alpha\n\nALPHA_SENTINEL only in alpha.\n' > "${A}/README.md"
+printf '# Beta\n\nBETA_SENTINEL only in beta.\n' > "${B}/README.md"
+printf '# Global\n\nGLOBAL_SENTINEL always visible.\n' > "${G}/dox/global.md"
+printf '# Shared\n\nSHARED_SENTINEL same content.\n' > "${A}/dox/shared.md"
+printf '# Shared\n\nSHARED_SENTINEL same content.\n' > "${B}/dox/shared.md"
+printf '# Shared\n\nSHARED_SENTINEL same content.\n' > "${G}/README.md"
+
+"${SEARCH}" add --db "${DB}" --repo alpha "${A}" >/dev/null 2>&1
+"${SEARCH}" add --db "${DB}" --repo beta "${B}" >/dev/null 2>&1
+"${SEARCH}" add --db "${DB}" --global "${G}" >/dev/null 2>&1
+
+query()
+{
+   "${SEARCH}" query --plain --db "${DB}" --no-rerank --limit 20 "$@"
+}
+
+out="`query --repo alpha ALPHA_SENTINEL`"
+expect_contains "alpha visible in alpha" "README.md|README.md|dox|" "${out}"
+out="`query --repo beta ALPHA_SENTINEL`"
+expect_eq "alpha hidden in beta" "" "${out}"
+out="`query --repo alpha BETA_SENTINEL`"
+expect_eq "beta hidden in alpha" "" "${out}"
+out="`query --repo alpha GLOBAL_SENTINEL`"
+expect_contains "global visible in alpha" "global.md|dox/global.md|dox|" "${out}"
+out="`query --repo beta GLOBAL_SENTINEL`"
+expect_contains "global visible in beta" "global.md|dox/global.md|dox|" "${out}"
+out="`query --all ALPHA_SENTINEL`"
+expect_contains "all sees alpha" "README.md|README.md|dox|" "${out}"
+out="`query --all BETA_SENTINEL`"
+expect_contains "all sees beta" "README.md|README.md|dox|" "${out}"
+out="`query --repo beta --all ALPHA_SENTINEL`"
+expect_contains "all overrides repo scope" "README.md|README.md|dox|" "${out}"
+out="`query --repo alpha --repo beta BETA_SENTINEL`"
+expect_contains "two repos visible" "README.md|README.md|dox|" "${out}"
+out="`query BETA_SENTINEL`"
+expect_contains "no scope means all" "README.md|README.md|dox|" "${out}"
+
+expect_eq "shared doc is one document" "1" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM docs WHERE title = 'shared.md';"`"
+expect_eq "shared doc has three locations" "3" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM locations l JOIN docs d ON d.id = l.doc_id WHERE d.title = 'shared.md';"`"
+
+out="`query --repo alpha SHARED_SENTINEL`"
+expect_eq "shared doc printed once" "1" "`printf '%s\n' "${out}" | wc -l`"
+expect_contains "canonical location prefers repo" "dox/shared.md|" "${out}"
+out="`query --repo beta SHARED_SENTINEL`"
+expect_contains "beta canonical location" "dox/shared.md|" "${out}"
+
+#
+# Reindexing the same source with a different repo changes visibility only.
+#
+docs_before="`sqlite3 "${DB}" "SELECT count(*) FROM docs;"`"
+locations_before="`sqlite3 "${DB}" "SELECT count(*) FROM locations;"`"
+chunks_before="`sqlite3 "${DB}" "SELECT count(*) FROM chunks;"`"
+
+"${SEARCH}" add --db "${DB}" --repo gamma "${A}" >/dev/null 2>&1
+out="`query --repo alpha ALPHA_SENTINEL`"
+expect_eq "old repo tag removed" "" "${out}"
+out="`query --repo gamma ALPHA_SENTINEL`"
+expect_contains "new repo tag applied" "README.md|README.md|dox|" "${out}"
+expect_eq "re-index kept documents" "${docs_before}" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM docs;"`"
+expect_eq "re-index kept locations" "${locations_before}" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM locations;"`"
+expect_eq "re-index kept chunks" "${chunks_before}" \
+   "`sqlite3 "${DB}" "SELECT count(*) FROM chunks;"`"
+
+json="$("${SEARCH}" query --db "${DB}" --no-rerank --json --repo gamma --limit 20 ALPHA_SENTINEL)"
+printf '%s' "${json}" | jq -e 'length == 1 and .[0].kind == "dox"' >/dev/null \
+   || fail "scoped json is wrong: ${json}"
+
+#
+# The rerank candidate query must obey the same scope.
+#
+LOG="${TMP}/requests.log"
+start_fake_ollama fixed "${LOG}"
+"${SEARCH}" embed --db "${DB}" --model test-model --url "${OLLAMA_URL}" >/dev/null 2>&1
+
+out="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --repo gamma --limit 20 ALPHA_SENTINEL)"
+expect_contains "rerank respects included repo" "README.md|README.md|dox|" "${out}"
+out="$("${SEARCH}" query --plain --db "${DB}" --model test-model --url "${OLLAMA_URL}" --repo beta --limit 20 ALPHA_SENTINEL)"
+expect_not_contains "rerank respects excluded repo" "ALPHA_SENTINEL" "${out}"
+
+echo "OK"
