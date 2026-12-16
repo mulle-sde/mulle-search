@@ -1,6 +1,6 @@
 cmake_minimum_required( VERSION 3.13...99.99)
 
-project( mulle-search VERSION 0.1.0 LANGUAGES NONE)
+project( mulle-search VERSION 0.1.1 LANGUAGES NONE)
 
 #
 # Primarily used for packaging on Linux

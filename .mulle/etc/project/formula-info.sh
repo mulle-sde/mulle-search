@@ -10,4 +10,4 @@ LANGUAGE="bash"                # c,cpp, objc, bash ...
 DEPENDENCIES='${MULLE_NAT_TAP}mulle-bashfunctions
 '
 
-DEBIAN_DEPENDENCIES="mulle-bashfunctions (>= 7.0.0), sqlite3, jq, curl, util-linux"
+DEBIAN_DEPENDENCIES="mulle-bashfunctions (>= 6.9.0), sqlite3, jq, curl, util-linux"

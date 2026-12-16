@@ -24,7 +24,7 @@ set( CPACK_STRIP_FILES false)
 set( CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/mulle-sde/${PROJECT_NAME}")
 
 # sqlite3, jq, curl and util-linux are used at runtime by the search scripts
-set( CPACK_DEBIAN_PACKAGE_DEPENDS "mulle-bashfunctions (>= 7.0.0), sqlite3, jq, curl, util-linux")
+set( CPACK_DEBIAN_PACKAGE_DEPENDS "mulle-bashfunctions (>= 6.9.0), sqlite3, jq, curl, util-linux")
 
 # stuff needed for RPM
 
