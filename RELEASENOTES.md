@@ -1,3 +1,7 @@
+### 0.1.1
+
+* fix debian package dependency
+
 ## 0.1.0
 
 * Initial release of `mulle-search`, a local, incremental full-text search
